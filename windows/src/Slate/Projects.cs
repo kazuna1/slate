@@ -46,6 +46,8 @@ internal sealed class Projects
     private sealed class Index
     {
         public DateTime ScannedAt { get; set; }
+        /// <summary><see cref="IndexVersion"/> of the scan that built this index.</summary>
+        public int Version { get; set; }
         public List<string> Repos { get; set; } = [];
         /// <summary>Every folder on the scanned drives (not inside repos or junk folders).</summary>
         public List<string> Folders { get; set; } = [];
@@ -87,6 +89,7 @@ internal sealed class Projects
                     _index.Repos = repos;
                     _index.Folders = folders;
                     _index.ScannedAt = DateTime.UtcNow;
+                    _index.Version = IndexVersion;
                     Save();
                 }
             }
@@ -114,21 +117,37 @@ internal sealed class Projects
         }
     }
 
-    private static void Walk(string dir, int depth, List<string> repos, List<string> folders)
+    /// <summary>How deep to look inside a repo for repos nested in it (a workspace repo holding repos\ndc).</summary>
+    private const int NestedRepoDepth = 3;
+
+    /// <summary>Bumped when the scan finds folders it used to miss, so old indexes are rescanned at once.</summary>
+    private const int IndexVersion = 2;
+
+    private static bool IsRepo(string dir) =>
+        Directory.Exists(Path.Combine(dir, ".git")) || File.Exists(Path.Combine(dir, ".git"));
+
+    /// <summary>True if a folder above <paramref name="path"/> is a git repo.</summary>
+    private static bool InsideRepo(string path)
     {
-        if (depth < 0 || folders.Count > 200_000) return;
+        for (var dir = Path.GetDirectoryName(path); dir != null && Path.GetPathRoot(dir) != dir; dir = Path.GetDirectoryName(dir))
+            if (IsRepo(dir)) return true;
+        return false;
+    }
+
+    /// <param name="repoDepth">-1 outside any repo. Inside one, only nested repos are indexed (not its src, docs, ...),
+    /// down to this many more levels.</param>
+    private static void Walk(string dir, int depth, List<string> repos, List<string> folders, int repoDepth = -1)
+    {
+        if (depth < 0 || repoDepth == 0 || folders.Count > 200_000) return;
         try
         {
             foreach (var sub in Directory.EnumerateDirectories(dir))
             {
                 if (Skip(sub)) continue;
-                folders.Add(sub);
-                if (Directory.Exists(Path.Combine(sub, ".git")))
-                {
-                    repos.Add(sub); // a project: don't index its insides (src, docs, ...)
-                    continue;
-                }
-                Walk(sub, depth - 1, repos, folders);
+                bool isRepo = IsRepo(sub);
+                if (repoDepth < 0 || isRepo) folders.Add(sub);
+                if (isRepo) repos.Add(sub);
+                Walk(sub, depth - 1, repos, folders, isRepo ? NestedRepoDepth : repoDepth < 0 ? -1 : repoDepth - 1);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -188,18 +207,45 @@ internal sealed class Projects
         foreach (var part in path.Split(Path.DirectorySeparatorChar))
             if (part.StartsWith('.') || part.StartsWith('$') || SkipDirs.Contains(part)) return;
         if (!Directory.Exists(path)) return; // a file, or already gone
-        lock (_lock)
+
+        Task.Run(() =>
         {
-            if (!_index.Folders.Contains(path, StringComparer.OrdinalIgnoreCase)) _index.Folders.Add(path);
-        }
+            try
+            {
+                // A folder renamed or moved in arrives with everything inside it ("AJIL MAIN FOLDER" → "MAIN"):
+                // index its contents too, the same way the full scan would.
+                bool isRepo = IsRepo(path);
+                bool inRepo = !isRepo && InsideRepo(path);
+                var repos = new List<string>();
+                var folders = new List<string>();
+                if (!inRepo) folders.Add(path);
+                if (isRepo) repos.Add(path);
+                Walk(path, 6, repos, folders, isRepo || inRepo ? NestedRepoDepth : -1);
+                if (folders.Count == 0 && repos.Count == 0) return;
+
+                lock (_lock)
+                {
+                    var known = new HashSet<string>(_index.Folders, StringComparer.OrdinalIgnoreCase);
+                    _index.Folders.AddRange(folders.Where(known.Add));
+                    var knownRepos = new HashSet<string>(_index.Repos, StringComparer.OrdinalIgnoreCase);
+                    _index.Repos.AddRange(repos.Where(knownRepos.Add));
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Indexing {path}", ex);
+            }
+        });
     }
 
     private void OnFolderRemoved(string path)
     {
+        bool Gone(string f) => f.Equals(path, StringComparison.OrdinalIgnoreCase)
+                               || f.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
         lock (_lock)
         {
-            _index.Folders.RemoveAll(f => f.Equals(path, StringComparison.OrdinalIgnoreCase)
-                                          || f.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+            _index.Folders.RemoveAll(Gone);
+            _index.Repos.RemoveAll(Gone);
         }
     }
 
@@ -226,6 +272,30 @@ internal sealed class Projects
             indexed = _index.Folders.OrderBy(f => f.Count(c => c == Path.DirectorySeparatorChar)).ToList();
         }
         return Rank(Candidates(config).Concat(indexed).ToList(), query).FirstOrDefault(Directory.Exists);
+    }
+
+    /// <summary>
+    /// Every existing folder named exactly <paramref name="name"/>, best first: known folders (by rank), then
+    /// the rest of the index (shallow paths first). Two or more means the name is ambiguous and the bar lets
+    /// you pick. <paramref name="knownOnly"/> skips the index, the way bare project names ("slate") work.
+    /// A path is never ambiguous: it returns nothing.
+    /// </summary>
+    public List<string> Named(string name, SlateConfig config, bool knownOnly = false)
+    {
+        name = name.Trim().Trim('\'', '"');
+        if (name.Length == 0 || Path.IsPathRooted(Environment.ExpandEnvironmentVariables(name))) return [];
+
+        bool Match(string p) => Path.GetFileName(p.TrimEnd('\\', '/')).Equals(name, StringComparison.OrdinalIgnoreCase);
+        var result = Candidates(config).Where(Match).ToList();
+        if (!knownOnly)
+        {
+            lock (_lock)
+            {
+                result.AddRange(_index.Folders.Where(Match).OrderBy(f => f.Count(c => c == Path.DirectorySeparatorChar)));
+            }
+        }
+        return result.Select(p => p.TrimEnd('\\', '/')).Where(Directory.Exists)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
     /// <summary>Remembers a folder that was opened, so it ranks higher next time (and tells zoxide too).</summary>
@@ -356,6 +426,7 @@ internal sealed class Projects
                     index.Used = null;
                 }
                 if (index.Folders.Count == 0) index.ScannedAt = DateTime.MinValue; // pre-1.6 index: scan now
+                if (index.Version < IndexVersion) index.ScannedAt = DateTime.MinValue; // older scan missed nested repos
                 return index;
             }
         }

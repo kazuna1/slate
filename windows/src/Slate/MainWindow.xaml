@@ -120,5 +120,24 @@
                 </Border.RenderTransform>
             </Border>
         </Border>
+
+        <!-- Folder picker: shown when the name you ran matches several folders ("cc foo" → D:\work\foo, D:\old\foo).
+             A popup, so the bar's window keeps its size; it never takes focus, keys stay in the input. -->
+        <Popup x:Name="Picker" PlacementTarget="{Binding ElementName=Bar}" Placement="Bottom"
+               AllowsTransparency="True" StaysOpen="True" PopupAnimation="None" Focusable="False">
+            <Border x:Name="PickerPanel" Padding="6" BorderThickness="1">
+                <DockPanel>
+                    <DockPanel DockPanel.Dock="Top" Margin="10,4,10,6">
+                        <TextBlock x:Name="PickerHint" DockPanel.Dock="Right" FontFamily="Segoe UI" FontSize="11"
+                                   VerticalAlignment="Center" Text="↑ ↓ choose  ·  Enter run  ·  Esc back"/>
+                        <TextBlock x:Name="PickerTitle" FontFamily="Segoe UI" FontSize="12" FontWeight="SemiBold"
+                                   VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <ScrollViewer x:Name="PickerScroll" MaxHeight="320" VerticalScrollBarVisibility="Auto" Focusable="False">
+                        <StackPanel x:Name="PickerItems"/>
+                    </ScrollViewer>
+                </DockPanel>
+            </Border>
+        </Popup>
     </Grid>
 </Window>

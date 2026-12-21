@@ -29,9 +29,22 @@ public partial class App : Application
     private Version? _notifiedUpdate;
     private bool _updating;
 
+    /// <summary>
+    /// Markers a running Claude Code session puts in its children's environment. If Slate itself was started
+    /// from such a session (a dev build, an update run from a terminal), every terminal it opens would inherit
+    /// them, and the claude started there would think it's a sub-session (transcripts off). User settings such
+    /// as CLAUDE_CODE_USE_BEDROCK are left alone.
+    /// </summary>
+    private static readonly string[] InheritedSessionVars =
+    {
+        "CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_ATTENDED",
+        "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
+    };
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        foreach (var name in InheritedSessionVars) Environment.SetEnvironmentVariable(name, null);
 
         if (e.Args.Length >= 2 && e.Args[0] == "--render-preview")
         {

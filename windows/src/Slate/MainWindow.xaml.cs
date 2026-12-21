@@ -52,6 +52,7 @@ public partial class MainWindow : Window
     private bool _summoning;
     private long _summonedAt;
     private int _focusAttempts;
+    private bool _focusConfirmed;
     private uint _taskbarCreatedMsg;
 
     private readonly DispatcherTimer _guard;
@@ -168,7 +169,20 @@ public partial class MainWindow : Window
 
     private void OnForegroundChanged(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
     {
-        if (_active) return;
+        if (_active)
+        {
+            // Clicked (or switched) to anything else: hide. WPF's Deactivated alone misses this, because the bar is
+            // brought forward natively and WPF often never counted it as active, so it never "deactivates".
+            // Only once focus is confirmed: while summoning, shell panels (Start, Search) still hold the foreground.
+            if (_focusConfirmed && !_summoning && hwnd != _hwnd)
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+                {
+                    if (_active && Native.GetForegroundWindow() != _hwnd) Dismiss(DismissReason.ClickAway);
+                });
+            }
+            return;
+        }
 
         // Show Desktop / clicking the desktop: make sure we're still owned by the window that's now in front.
         string cls = Native.GetClassName(hwnd);
@@ -206,6 +220,7 @@ public partial class MainWindow : Window
         _active = true;
         _summonedAt = Environment.TickCount64;
         _focusAttempts = 0;
+        _focusConfirmed = false;
         _dismissedShellFlyout = false;
         _previousForeground = Native.GetForegroundWindow();
         _completer.Refresh(_config);
@@ -244,7 +259,11 @@ public partial class MainWindow : Window
     private void VerifyFocus()
     {
         if (!_active) return;
-        if (Native.GetForegroundWindow() == _hwnd && Input.IsKeyboardFocused) return;
+        if (Native.GetForegroundWindow() == _hwnd && Input.IsKeyboardFocused)
+        {
+            _focusConfirmed = true; // from now on, the foreground moving elsewhere hides the bar
+            return;
+        }
 
         if (++_focusAttempts > MaxFocusAttempts)
         {
@@ -289,6 +308,7 @@ public partial class MainWindow : Window
     {
         if (!_active) return;
         _active = false;
+        ClosePicker();
 
         _history.ResetNavigation();
         if (reason == DismissReason.Escape) Input.Clear();
@@ -487,6 +507,12 @@ public partial class MainWindow : Window
 
     private void OnInputPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (_pickList != null && HandlePickerKey(e.Key)) // the picker owns ↑ ↓ Tab Enter Esc while it's open
+        {
+            e.Handled = true;
+            return;
+        }
+
         switch (e.Key)
         {
             case Key.Enter:
@@ -520,6 +546,7 @@ public partial class MainWindow : Window
     private void OnInputTextChanged(object sender, TextChangedEventArgs e)
     {
         if (!_completing) _cycleIndex = -1; // user typed: start a fresh completion next Tab
+        ClosePicker(); // the text the picker was for has changed
         UpdatePlaceholder();
         UpdateGhost();
         QueueOverlay();
@@ -744,8 +771,10 @@ public partial class MainWindow : Window
         Input.CaretIndex = text.Length;
     }
 
-    private void Submit(bool forceTerminal = false)
+    /// <param name="chosenFolder">The folder picked from the picker, when the name matched several.</param>
+    private void Submit(bool forceTerminal = false, string? chosenFolder = null)
     {
+        ClosePicker();
         string text = Input.Text.Trim();
         if (text.Length == 0)
         {
@@ -791,7 +820,16 @@ public partial class MainWindow : Window
         // Just a project name ("slate", "slate -c"): run projectCommand (claude) inside it.
         if (ProjectLaunch(text) is (string projectFolder, string projectArgs))
         {
-            folder = projectFolder;
+            if (chosenFolder == null)
+            {
+                var named = _projects.Named(System.IO.Path.GetFileName(projectFolder), _config, knownOnly: true);
+                if (named.Count > 1)
+                {
+                    ShowPicker(named, System.IO.Path.GetFileName(projectFolder), forceTerminal);
+                    return;
+                }
+            }
+            folder = chosenFolder ?? projectFolder;
             _projects.Visited(folder, _config);
             command = ProjectCommand.Build(_config.ProjectCommand, projectFolder, projectArgs);
         }
@@ -813,7 +851,13 @@ public partial class MainWindow : Window
 
             if (query.Length > 0)
             {
-                folder = _projects.Resolve(query, _config);
+                // Several folders with exactly this name: let the user pick instead of guessing.
+                if (chosenFolder == null && _projects.Named(query, _config) is { Count: > 1 } named)
+                {
+                    ShowPicker(named, query.Trim('\'', '"'), forceTerminal);
+                    return;
+                }
+                folder = chosenFolder ?? _projects.Resolve(query, _config);
                 if (folder == null)
                 {
                     Notify?.Invoke("Slate", $"No folder matches \"{query}\". Open it once in a terminal, or add its parent to projectRoots.");
@@ -862,6 +906,129 @@ public partial class MainWindow : Window
         if (_config.Shortcuts.ContainsKey(name) || Commands.IsCommand(name)) return null;
         string? folder = _completer.ExactFolder(name);
         return folder != null && System.IO.Directory.Exists(folder) ? (folder, rest) : null;
+    }
+
+    // ---------------------------------------------------------------------
+    // Folder picker (several folders share the name that was run)
+    // ---------------------------------------------------------------------
+
+    private List<string>? _pickList;
+    private int _pickIndex;
+    private bool _pickForceTerminal;
+
+    /// <summary>Lists the folders under the bar; the input keeps focus and its text, so Esc goes back to editing.</summary>
+    private void ShowPicker(List<string> folders, string name, bool forceTerminal)
+    {
+        _pickList = folders;
+        _pickIndex = 0;
+        _pickForceTerminal = forceTerminal;
+
+        var a = _config.Appearance;
+        var promptColor = Theme.ParseColor(a.PromptColor, Violet);
+        var dim = Theme.Solid(a.PlaceholderColor, Colors.Gray);
+        string background = a.Background is { Count: > 0 } stops ? stops[^1] : "#12062B";
+
+        PickerPanel.Width = Bar.ActualWidth > 0 ? Bar.ActualWidth : Math.Max(200, a.Width);
+        PickerPanel.CornerRadius = new CornerRadius(Math.Clamp(a.CornerRadius, 0, 14));
+        PickerPanel.Background = new SolidColorBrush(Theme.WithAlpha(Theme.ParseColor(background, Color.FromRgb(0x12, 0x06, 0x2B)), 0.97));
+        PickerPanel.BorderBrush = new SolidColorBrush(Theme.WithAlpha(Theme.ParseColor(a.BorderColor, Violet), 0.6));
+        PickerTitle.Text = $"{folders.Count} folders named \"{name}\"";
+        PickerTitle.Foreground = new SolidColorBrush(promptColor);
+        PickerHint.Foreground = dim;
+
+        var font = new FontFamily(a.FontFamily);
+        double size = Math.Max(10, a.FontSize * 0.72);
+        var text = Theme.Solid(a.TextColor, Colors.White);
+        PickerItems.Children.Clear();
+        for (int i = 0; i < folders.Count; i++)
+        {
+            string shown = ShortenPath(CommandRunner.Abbreviate(folders[i]), 90);
+            int cut = shown.LastIndexOfAny(new[] { '\\', '/' }) + 1;
+            var line = new TextBlock { FontFamily = font, FontSize = size, TextTrimming = TextTrimming.CharacterEllipsis };
+            line.Inlines.Add(new System.Windows.Documents.Run(shown[..cut]) { Foreground = dim });
+            line.Inlines.Add(new System.Windows.Documents.Run(shown[cut..]) { Foreground = text, FontWeight = FontWeights.SemiBold });
+
+            int index = i;
+            var row = new Border
+            {
+                Child = line,
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(10, 6, 10, 6),
+                Cursor = Cursors.Hand,
+                ToolTip = folders[i],
+            };
+            row.MouseEnter += (_, _) => SelectPick(index);
+            row.MouseLeftButtonUp += (_, _) =>
+            {
+                SelectPick(index);
+                RunPick(Keyboard.Modifiers.HasFlag(ModifierKeys.Shift));
+            };
+            PickerItems.Children.Add(row);
+        }
+
+        // Below the bar, or above it when the bar sits at the bottom of the screen.
+        bool above = a.Anchor.Trim().Equals("bottom", StringComparison.OrdinalIgnoreCase);
+        Picker.Placement = above ? System.Windows.Controls.Primitives.PlacementMode.Top : System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        Picker.VerticalOffset = above ? -8 : 8;
+        PickerScroll.ScrollToTop();
+        SelectPick(0);
+        Picker.IsOpen = true;
+    }
+
+    private void ClosePicker()
+    {
+        if (_pickList == null) return;
+        _pickList = null;
+        Picker.IsOpen = false;
+        PickerItems.Children.Clear();
+    }
+
+    private void SelectPick(int index)
+    {
+        if (_pickList == null) return;
+        _pickIndex = (index % _pickList.Count + _pickList.Count) % _pickList.Count;
+        var highlight = new SolidColorBrush(Theme.WithAlpha(Theme.ParseColor(_config.Appearance.PromptColor, Violet), 0.22));
+        for (int i = 0; i < PickerItems.Children.Count; i++)
+            if (PickerItems.Children[i] is Border row) row.Background = i == _pickIndex ? highlight : Brushes.Transparent;
+        if (PickerItems.Children[_pickIndex] is FrameworkElement selected) selected.BringIntoView();
+    }
+
+    private void RunPick(bool shift)
+    {
+        if (_pickList == null) return;
+        string folder = _pickList[_pickIndex];
+        bool forceTerminal = _pickForceTerminal || shift;
+        ClosePicker();
+        Submit(forceTerminal, folder);
+    }
+
+    /// <summary>True if the key was the picker's.</summary>
+    private bool HandlePickerKey(Key key)
+    {
+        bool shift = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
+        switch (key)
+        {
+            case Key.Up: SelectPick(_pickIndex - 1); return true;
+            case Key.Down: SelectPick(_pickIndex + 1); return true;
+            case Key.Tab: SelectPick(_pickIndex + (shift ? -1 : 1)); return true;
+            case Key.Enter: RunPick(shift); return true;
+            case Key.Escape: ClosePicker(); return true;
+            default: return false;
+        }
+    }
+
+    /// <summary>"D:\a\b\c\d\e\foo" → "D:\a\…\e\foo" when it's longer than <paramref name="max"/>; the name always stays.</summary>
+    private static string ShortenPath(string path, int max)
+    {
+        if (path.Length <= max) return path;
+        var parts = path.Split('\\');
+        if (parts.Length < 4) return path;
+        for (int keep = parts.Length - 2; keep >= 1; keep--)
+        {
+            string s = parts[0] + "\\…\\" + string.Join('\\', parts[^keep..]);
+            if (s.Length <= max || keep == 1) return s;
+        }
+        return path;
     }
 
     /// <summary>The repo in "git clone &lt;name&gt;", "clone &lt;name&gt;" or "gc &lt;name&gt;", if it isn't already a URL or path.</summary>

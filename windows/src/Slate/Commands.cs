@@ -33,6 +33,8 @@ internal static class Commands
         var exts = (Environment.GetEnvironmentVariable("PATHEXT") ?? ".EXE;.CMD;.BAT;.COM")
             .Split(';', StringSplitOptions.RemoveEmptyEntries)
             .Append(".PS1")
+            // Control Panel applets (main.cpl = Mouse, desk.cpl, ...) are never what someone typing "main" means.
+            .Where(e => !e.Equals(".CPL", StringComparison.OrdinalIgnoreCase))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? string.Empty).Split(';', StringSplitOptions.RemoveEmptyEntries))
         {

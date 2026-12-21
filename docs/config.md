@@ -124,6 +124,10 @@ Globs (`rm *.log`) and anything interactive (`claude`, `vim`, `ssh`, servers) al
    (file-system watchers on Windows; on macOS, Spotlight is asked for anything created since the last scan).
    So a folder you made a second ago works on the first try: `z my-new-folder`.
 
+**Same name, several folders** (Windows): if more than one folder is named exactly what you typed (`cc foo` with
+`D:\work\foo` and `D:\old\foo`), Enter shows them in a list under the bar. ↑ / ↓ chooses, Enter runs it there,
+Esc goes back to editing. The one you pick ranks first next time.
+
 Within each step, an exact folder name beats a prefix, which beats a partial match. Typing just a project name
 (`slate`) only uses steps 3–5, so a random folder somewhere can't take over a word you meant as a command.
 
